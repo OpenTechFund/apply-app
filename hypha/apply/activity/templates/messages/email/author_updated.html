@@ -3,7 +3,7 @@
 {% load i18n %}
 
 {% block content %}{# fmt:off #}
-{% blocktrans with title=source.title %}You have been assigned as an Applicant to submission "{{ title }}".{% endblocktrans %}
+{% blocktrans with title=source.title old_author=old_author.get_full_name|default:old_author.email new_author=source.user.get_full_name|default:source.user.email %}The author of the submission "{{ title }}" has been changed from {{ old_author }} to {{ new_author }}.{% endblocktrans %}
 {% endblock %}
 
 {% block more_info %}

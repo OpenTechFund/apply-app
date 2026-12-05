@@ -5,6 +5,7 @@ import wagtail.blocks
 from bs4 import BeautifulSoup
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
+from django.core import mail
 from django.http import Http404
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
@@ -31,6 +32,7 @@ from hypha.apply.projects.models import Project
 from hypha.apply.projects.models.project import CONTRACTING
 from hypha.apply.projects.tests.factories import ProjectFactory
 from hypha.apply.review.tests.factories import ReviewFactory
+from hypha.apply.users.models import User
 from hypha.apply.users.tests.factories import (
     ApplicantFactory,
     CommunityReviewerFactory,
@@ -711,19 +713,119 @@ class TestStaffSubmissionView(BaseSubmissionViewTestCase):
 class TestAuthorUpdateView(BaseSubmissionViewTestCase):
     user_factory = StaffFactory
 
+    def post_author(self, submission, email):
+        data = {
+            "author_form": "",
+            "email": email,
+        }
+        return self.post_page(submission, data, view_name="change_author")
+
     def test_staff_can_update_author(self):
         submission = ApplicationSubmissionFactory()
         new_author = ApplicantFactory()
 
-        data = {
-            "author_form": "",
-            "author": new_author.id,
-        }
-        response = self.post_page(submission, data, view_name="change_author")
+        response = self.post_author(submission, new_author.email)
         self.assertEqual(response.status_code, 200)
 
         submission.refresh_from_db()
         self.assertEqual(submission.user, new_author)
+
+    def test_non_staff_cannot_update_author(self):
+        submission = ApplicationSubmissionFactory()
+        original_author = submission.user
+        other = ApplicantFactory()
+
+        self.client.force_login(ApplicantFactory())
+        response = self.post_author(submission, other.email)
+
+        # staff_required rejects non-staff users.
+        self.assertEqual(response.status_code, 403)
+        submission.refresh_from_db()
+        self.assertEqual(submission.user, original_author)
+
+    @override_settings(SEND_MESSAGES=True)
+    def test_existing_email_replaces_author_and_notifies_both(self):
+        submission = ApplicationSubmissionFactory()
+        old_author = submission.user
+        new_author = ApplicantFactory()
+
+        # Email matching is case-insensitive.
+        response = self.post_author(submission, new_author.email.upper())
+        self.assertEqual(response.status_code, 200)
+
+        submission.refresh_from_db()
+        self.assertEqual(submission.user, new_author)
+
+        recipients = {addr for message in mail.outbox for addr in message.to}
+        self.assertIn(new_author.email, recipients)
+        self.assertIn(old_author.email, recipients)
+
+    def test_activity_recorded_and_team_visible(self):
+        submission = ApplicationSubmissionFactory()
+        new_author = ApplicantFactory()
+
+        self.post_author(submission, new_author.email)
+
+        activity = Activity.objects.filter(
+            message__icontains="updated author from"
+        ).first()
+        self.assertIsNotNone(activity)
+        self.assertEqual(activity.visibility, TEAM)
+
+    @override_settings(SEND_MESSAGES=True)
+    def test_unknown_email_creates_user_and_sends_activation(self):
+        submission = ApplicationSubmissionFactory()
+        old_author = submission.user
+        email = "brand.new@example.org"
+        self.assertFalse(User.objects.filter(email=email).exists())
+
+        response = self.post_author(submission, email)
+        self.assertEqual(response.status_code, 200)
+
+        new_user = User.objects.get(email=email)
+        submission.refresh_from_db()
+        self.assertEqual(submission.user, new_user)
+        self.assertTrue(new_user.is_applicant)
+
+        # The new author receives an activation email plus the
+        # author-change email; the old author is notified too.
+        to_new_author = [m for m in mail.outbox if email in m.to]
+        self.assertGreaterEqual(len(to_new_author), 2)
+        self.assertTrue(any(old_author.email in m.to for m in mail.outbox))
+
+    @override_settings(SEND_MESSAGES=True)
+    def test_current_author_email_is_rejected(self):
+        submission = ApplicationSubmissionFactory()
+        original_author = submission.user
+
+        response = self.post_author(submission, original_author.email)
+
+        self.assertEqual(response.status_code, 400)
+        submission.refresh_from_db()
+        self.assertEqual(submission.user, original_author)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_invalid_or_inactive_email_is_form_error(self):
+        submission = ApplicationSubmissionFactory()
+        original_author = submission.user
+        inactive = ApplicantFactory(is_active=False)
+
+        for bad_email in ("not-an-email", inactive.email):
+            response = self.post_author(submission, bad_email)
+            self.assertEqual(response.status_code, 400)
+            submission.refresh_from_db()
+            self.assertEqual(submission.user, original_author)
+
+    def test_staff_email_is_form_error(self):
+        submission = ApplicationSubmissionFactory()
+        original_author = submission.user
+        staff = StaffFactory()
+
+        response = self.post_author(submission, staff.email)
+
+        self.assertEqual(response.status_code, 400)
+        submission.refresh_from_db()
+        self.assertEqual(submission.user, original_author)
 
 
 class TestReviewersUpdateView(BaseSubmissionViewTestCase):

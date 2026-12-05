@@ -500,6 +500,20 @@ class EmailAdapter(AdapterBase):
 
             return recipients
 
+        if message_type == MESSAGES.UPDATE_AUTHOR:
+            # Notify both the new author and the previous author (passed as
+            # `related`), plus EDIT co-applicants as for other
+            # applicant-facing messages.
+            recipients = [source.user.email]
+            old_author = kwargs.get("related")
+            if old_author and old_author.email not in recipients:
+                recipients.append(old_author.email)
+            co_applicants = source.co_applicants.filter(
+                role__in=[CoApplicantRole.EDIT]
+            ).values_list("user__email", flat=True)
+            recipients += [email for email in co_applicants if email not in recipients]
+            return recipients
+
         if isinstance(source, ApplicationSubmission):
             # co-applicants edit/full-access access
             co_applicants = source.co_applicants.filter(

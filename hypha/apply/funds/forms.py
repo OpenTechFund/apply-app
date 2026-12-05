@@ -5,12 +5,14 @@ from operator import methodcaller
 
 import nh3
 from django import forms
+from django.contrib.auth.models import Group
 from django.utils.safestring import mark_safe
 from django.utils.translation import gettext_lazy as _
 from wagtail.signal_handlers import disable_reference_index_auto_update
 
 from hypha.apply.categories.models import MetaTerm
 from hypha.apply.users.models import User
+from hypha.apply.users.roles import APPLICANT_GROUP_NAME
 
 from .models import (
     ApplicationSubmission,
@@ -331,10 +333,20 @@ def make_role_reviewer_fields():
 
 
 class UpdateAuthorForm(ApplicationSubmissionModelForm):
-    author = forms.ModelChoiceField(
-        queryset=User.objects.applicants(),
-        label=_("Applicants"),
-        required=True,
+    """Change the author of a submission by email address.
+
+    The previous dropdown could only pick existing applicants, so it could
+    not express the "unknown user" case: staff may enter the email of a
+    person without an account, in which case an account is created for them
+    and an activation email is sent.
+    """
+
+    email = forms.EmailField(
+        label=_("Author email"),
+        help_text=_(
+            "Enter the email of an existing user, or of a new person. "
+            "New people will receive an account activation email."
+        ),
     )
 
     class Meta:
@@ -343,14 +355,50 @@ class UpdateAuthorForm(ApplicationSubmissionModelForm):
 
     def __init__(self, *args, **kwargs):
         kwargs.pop("user")
+        # Needed to send the activation email when the author is a new user.
+        self.site = kwargs.pop("site", None)
         super().__init__(*args, **kwargs)
-        self.fields["author"].queryset = User.objects.applicants().exclude(
-            id=self.instance.user.id
-        )
-        self.fields["author"].widget.attrs.update({"data-js-choices": ""})
+        self._existing_author = None
+
+    def clean_email(self):
+        email = self.cleaned_data["email"].strip()
+        if email.lower() == self.instance.user.email.lower():
+            raise forms.ValidationError(
+                _("This user is already the author of this submission.")
+            )
+        # Pre-check the cases for which get_or_create_and_notify raises
+        # IntegrityError so that they surface as form errors, not a 500.
+        matches = list(User.objects.filter(email__iexact=email)[:2])
+        if len(matches) > 1:
+            raise forms.ValidationError(
+                _("Multiple accounts exist for this email. Please contact an admin.")
+            )
+        if matches:
+            existing = matches[0]
+            if not existing.is_active:
+                raise forms.ValidationError(
+                    _("An inactive account exists for this email address.")
+                )
+            if existing.is_apply_staff:
+                raise forms.ValidationError(
+                    _("Staff members cannot be set as the author of a submission.")
+                )
+            self._existing_author = existing
+        return email
 
     def save(self, *args, **kwargs):
-        self.instance.user = self.cleaned_data["author"]
+        author = self._existing_author
+        if author is None:
+            author, _created = User.objects.get_or_create_and_notify(
+                email=self.cleaned_data["email"], site=self.site
+            )
+        # Make sure the new author is in the applicant group, mirroring
+        # the account creation flow for new submissions.
+        if not author.is_applicant:
+            applicant_group = Group.objects.get(name=APPLICANT_GROUP_NAME)
+            author.groups.add(applicant_group)
+            author.save()
+        self.instance.user = author
         self.instance.save()
         return self.instance
 
