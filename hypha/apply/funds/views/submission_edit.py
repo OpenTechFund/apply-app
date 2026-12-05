@@ -31,6 +31,7 @@ from django_htmx.http import (
     HttpResponseClientRedirect,
     HttpResponseClientRefresh,
 )
+from wagtail.models import Site
 
 from hypha.apply.activity.messaging import MESSAGES, messenger
 from hypha.apply.determinations.views import (
@@ -658,7 +659,11 @@ class UpdateAuthorView(View):
         return super(UpdateAuthorView, self).dispatch(request, *args, **kwargs)
 
     def get(self, *args, **kwargs):
-        author_form = self.form_class(user=self.request.user, instance=self.submission)
+        author_form = self.form_class(
+            user=self.request.user,
+            instance=self.submission,
+            site=Site.find_for_request(self.request),
+        )
         return render(
             self.request,
             self.template,
@@ -671,7 +676,10 @@ class UpdateAuthorView(View):
 
     def post(self, *args, **kwargs):
         form = self.form_class(
-            self.request.POST, user=self.request.user, instance=self.submission
+            self.request.POST,
+            user=self.request.user,
+            instance=self.submission,
+            site=Site.find_for_request(self.request),
         )
         old_author = self.submission.user
         if form.is_valid():
